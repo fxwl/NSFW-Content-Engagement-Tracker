@@ -611,13 +611,6 @@ SOFTWARE.
 
 ---
 
-## 📞 联系方式
-
-- **Issues**：[GitHub Issues](https://github.com/your-repo/nsfw-content-engagement-tracker/issues)
-- **Discussions**：[GitHub Discussions](https://github.com/your-repo/nsfw-content-engagement-tracker/discussions)
-
----
-
 ## 🙏 致谢
 
 - [Hugging Face](https://huggingface.co/) - 提供 AI 模型托管
