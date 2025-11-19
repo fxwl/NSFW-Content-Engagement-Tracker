@@ -8,28 +8,14 @@ import sys
 import time
 import threading
 import ctypes
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import ImageGrab, Image, ImageDraw
 import pystray
 from pystray import MenuItem as item
  
  
-print("准备导入TensorFlow和nsfwpy...")
- 
-try:
-    import tensorflow as tf
-    tf_version = getattr(tf, '__version__', '未知版本')
-    print(f"TensorFlow版本: {tf_version}")
-except Exception as e:
-    print(f"TensorFlow导入时出错: {e}")
-    print("尝试继续加载其他依赖...")
- 
-# 尝试导入nsfwpy
-try:
-    from nsfwpy import NSFW
-    print("nsfwpy库导入成功")
-except Exception as e:
-    print(f"nsfwpy导入时出错: {e}")
-    print("警告: nsfwpy库未正确安装，程序可能无法正常工作")
+# 延迟导入 Transformers 和 Torch，加快启动速度
+# 这些库会在 NSFWDetector 初始化时按需导入
  
 class Config:
     """配置类（已废弃，使用 ConfigManager）"""
@@ -63,192 +49,134 @@ class Config:
         self.manager.set('share_reminder_threshold', self.share_reminder_threshold)
  
 class NSFWDetector:
-    """NSFW检测器 - 仅使用真实模型"""
-    def __init__(self, model_path=None):
-        print("初始化NSFW检测器（使用真实模型）...")
+    """NSFW检测器 - 使用 Hugging Face Transformers 模型"""
+    def __init__(self, model_path=None, splash=None):
+        print("初始化NSFW检测器...")
         self.detector = None
-        self.tf_available = False
-        self.nsfwpy_available = False
+        self.transformers_available = None  # 延迟检查
+        self.torch_available = None  # 延迟检查
+        self.model_loaded = False
+        self.splash = splash  # 保存splash引用用于显示下载进度
         
-        # 设置模型路径到项目根目录
-        if model_path is None:
-            # 获取当前脚本所在目录
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            # 设置模型目录为项目根目录下的 models 文件夹
-            self.model_path = os.path.join(script_dir, "models")
-            # 确保目录存在
-            os.makedirs(self.model_path, exist_ok=True)
-            print(f"模型将保存到: {self.model_path}")
-        else:
-            self.model_path = model_path
-         
-        # 检查依赖是否可用
-        try:
-            import tensorflow as tf
-            self.tf_available = True
-        except:
-            pass
-             
-        try:
-            from nsfwpy import NSFW
-            self.nsfwpy_available = True
-        except:
-            pass
-             
-        if self.tf_available and self.nsfwpy_available:
-            self.initialize_detector()
-        else:
-            print("警告: 缺少必要依赖，NSFW检测功能将不可用")
-            if not self.tf_available:
-                print("  - TensorFlow未正确安装")
-            if not self.nsfwpy_available:
-                print("  - nsfwpy未正确安装")
+        # 不在初始化时加载模型，等到第一次检测时再加载
+        print("✓ 检测器已就绪（模型将在首次检测时加载）")
      
+    def check_model_exists(self):
+        """检查模型是否已下载"""
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        model_cache_dir = os.path.join(script_dir, "models")
+        model_local_path = os.path.join(model_cache_dir, "models--Falconsai--nsfw_image_detection")
+        return os.path.exists(model_local_path)
+    
     def initialize_detector(self):
-        """初始化真实的NSFW模型"""
-        progress_window = None
+        """初始化 Hugging Face Transformers NSFW 模型（在后台线程中）"""
         try:
-            print("正在加载nsfwpy模型...")
-             
-            # 仅在TensorFlow可用时尝试GPU配置
-            if self.tf_available:
-                import tensorflow as tf
-                # 限制TensorFlow内存使用
-                try:
-                    gpus = tf.config.experimental.list_physical_devices('GPU')
-                    if gpus:
-                        try:
-                            for gpu in gpus:
-                                tf.config.experimental.set_memory_growth(gpu, True)
-                            print("已设置GPU内存增长模式")
-                        except RuntimeError as e:
-                            print(f"GPU内存配置失败: {e}")
-                except Exception as e:
-                    print(f"TensorFlow GPU配置时出错: {e}")
-             
-            # 仅在nsfwpy可用时尝试初始化
-            if self.nsfwpy_available:
-                from nsfwpy import NSFW
-                
-                # 定义模型路径（优先使用项目目录）
-                project_model_path = os.path.join(self.model_path, "model.onnx")
-                default_model_path = os.path.expanduser("~/AppData/Local/nsfwpy/model.onnx")
-                
-                # 按优先级查找模型文件
-                model_to_use = None
-                
-                # 1. 优先使用项目目录的模型
-                if os.path.exists(project_model_path):
-                    file_size = os.path.getsize(project_model_path) / (1024 * 1024)  # MB
-                    print(f"找到模型文件: {project_model_path}")
-                    print(f"文件大小: {file_size:.1f} MB")
-                    
-                    # 检查文件大小是否合理
-                    if file_size >= 10:  # 至少 10MB
-                        model_to_use = project_model_path
-                        print("✓ 使用项目目录的模型文件")
-                    else:
-                        print("⚠ 警告: 项目目录的模型文件大小异常，尝试使用系统默认位置")
-                
-                # 2. 如果项目目录没有，尝试使用系统默认位置
-                if not model_to_use and os.path.exists(default_model_path):
-                    file_size = os.path.getsize(default_model_path) / (1024 * 1024)  # MB
-                    print(f"找到模型文件: {default_model_path}")
-                    print(f"文件大小: {file_size:.1f} MB")
-                    
-                    if file_size >= 10:
-                        model_to_use = default_model_path
-                        print("✓ 使用系统默认位置的模型文件")
-                        
-                        # 复制到项目目录作为备份
-                        try:
-                            import shutil
-                            print(f"复制模型到项目目录: {project_model_path}")
-                            shutil.copy2(default_model_path, project_model_path)
-                            print(f"✓ 模型已备份到项目目录")
-                        except Exception as copy_error:
-                            print(f"备份失败: {copy_error}（不影响使用）")
-                    else:
-                        print("⚠ 警告: 模型文件大小异常，可能已损坏")
-                        print("正在删除损坏的文件...")
-                        try:
-                            os.remove(default_model_path)
-                            print("✓ 已删除损坏的模型文件")
-                        except Exception as del_error:
-                            print(f"✗ 删除失败: {del_error}")
-                
-                # 3. 如果找到了有效的模型文件，直接加载
-                if model_to_use:
-                    print(f"加载模型: {model_to_use}")
-                    self.detector = NSFW(model_to_use)
-                else:
-                    # 4. 没有找到模型，让 nsfwpy 自动下载
-                    print("未找到模型文件，nsfwpy 将自动下载...")
-                    print(f"下载位置: {default_model_path}")
-                    
-                    # 显示下载进度窗口
-                    try:
-                        from download_progress import show_download_progress
-                        progress_window = show_download_progress()
-                        progress_window.update_status("正在下载模型文件...")
-                    except:
-                        progress_window = None
-                    
-                    self.detector = NSFW()
-                    
-                    # 下载完成后，复制到项目目录
-                    try:
-                        import shutil
-                        import time
-                        
-                        if progress_window:
-                            progress_window.update_status("下载完成，正在保存...")
-                        
-                        time.sleep(2)  # 等待下载完成
-                        
-                        if os.path.exists(default_model_path):
-                            print(f"复制模型到项目目录: {project_model_path}")
-                            shutil.copy2(default_model_path, project_model_path)
-                            print(f"✓ 模型已保存到项目目录")
-                            
-                            if progress_window:
-                                progress_window.update_status("模型保存成功！")
-                                time.sleep(1)
-                    except Exception as copy_error:
-                        print(f"备份模型失败: {copy_error}（不影响使用）")
-                    finally:
-                        if progress_window:
-                            progress_window.close()
-                
-                print("✓ NSFW模型加载成功")
+            print("正在加载 NSFW 检测模型...")
+            print("模型: Falconsai/nsfw_image_detection")
+            
+            from transformers import pipeline
+            import os
+            
+            # 设置模型缓存目录为项目的 models 文件夹
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            model_cache_dir = os.path.join(script_dir, "models")
+            os.makedirs(model_cache_dir, exist_ok=True)
+            
+            print(f"模型缓存目录: {model_cache_dir}")
+            
+            # 检查本地是否已有模型
+            model_exists = self.check_model_exists()
+            
+            if model_exists:
+                print("✓ 发现本地缓存模型，直接加载...")
+                if self.splash:
+                    self.splash.update_status("正在加载模型...", "从本地缓存加载")
+            else:
+                print("首次运行会自动下载模型（约343MB），请稍候...")
+                if self.splash:
+                    self.splash.update_status("正在下载模型...", "首次运行需要下载约343MB，请耐心等待")
+                    self.splash.set_indeterminate()
+            
+            # 加载模型（使用CPU，显存占用低）
+            # device=-1 表示使用CPU，如果要用GPU可以设为0
+            # cache_dir 指定模型缓存到项目目录
+            # framework="pt" 强制使用 PyTorch，避免 TensorFlow 依赖
+            import torch
+            
+            # 如果需要下载，显示进度
+            progress_thread = None
+            if not model_exists and self.splash:
+                # 启动一个线程来更新进度（模拟，因为transformers不提供实时进度）
+                import threading
+                progress_thread = threading.Thread(target=self._simulate_download_progress, daemon=False)
+                progress_thread.start()
+            
+            # 加载模型（这个过程会阻塞，直到下载和加载完成）
+            # 注意：这里会阻塞，但因为是在后台线程中，不会影响 splash 界面
+            self.detector = pipeline(
+                "image-classification",
+                model="Falconsai/nsfw_image_detection",
+                device=-1,  # 使用CPU
+                framework="pt",  # 强制使用 PyTorch
+                trust_remote_code=True,
+                model_kwargs={
+                    "cache_dir": model_cache_dir,
+                    "dtype": torch.float32,  # 使用 dtype 而不是 torch_dtype
+                    "low_cpu_mem_usage": True  # 低内存模式
+                }
+            )
+            
+            # 等待进度线程结束
+            if progress_thread and progress_thread.is_alive():
+                progress_thread.join(timeout=2)
+            
+            if self.splash:
+                self.splash.update_progress(100)
+                self.splash.update_status("模型加载完成", "准备就绪")
+                import time
+                time.sleep(0.5)
+                self.splash.set_indeterminate()
+            
+            print("✓ NSFW 模型加载成功")
+            print("  - 模型: Falconsai/nsfw_image_detection")
+            print("  - 模型大小: ~343MB")
+            print("  - 运行设备: CPU")
+            print("  - 预计推理时间: ~300-500ms/图")
+            print("  - 分类: drawings, hentai, neutral, porn, sexy")
+            print(f"  - 模型位置: {model_cache_dir}")
+            
         except Exception as e:
-            # 关闭进度窗口
-            if progress_window:
-                try:
-                    progress_window.close()
-                except:
-                    pass
-            
-            error_msg = str(e)
-            print(f"NSFW模型加载失败: {e}")
-            
-            # 检查是否是模型文件损坏的错误
-            if "ModelProto does not have a graph" in error_msg or "Load model" in error_msg:
-                print()
-                print("=" * 60)
-                print("⚠ 模型文件已损坏！")
-                print("=" * 60)
-                print()
-                print("解决方案:")
-                print("  1. 手动删除以下文件:")
-                print(f"     {project_model_path}")
-                print(f"     {default_model_path}")
-                print("  2. 然后重新运行程序，会自动重新下载")
-                print()
-                print("=" * 60)
-            
+            print(f"NSFW 模型加载失败: {e}")
             import traceback
             traceback.print_exc()
+            self.detector = None
+    
+    def _simulate_download_progress(self):
+        """模拟下载进度（因为transformers不提供实时进度回调）"""
+        if not self.splash:
+            return
+        
+        import time
+        # 模拟下载进度，更慢更真实（343MB 大约需要 2-5 分钟）
+        for i in range(0, 101, 1):  # 改为1，更细腻的进度
+            if self.check_model_exists() and i > 95:
+                # 模型已下载完成，且进度接近100%
+                self.splash.update_progress(100)
+                self.splash.update_status("下载完成", "正在加载模型...")
+                break
+            time.sleep(1.5)  # 更慢的更新速度，更真实
+            try:
+                self.splash.update_progress(i)
+                if i < 20:
+                    self.splash.update_status("正在下载模型...", f"下载中 {i}% - 约需 2-5 分钟，请耐心等待")
+                elif i < 50:
+                    self.splash.update_status("正在下载模型...", f"下载中 {i}% - 正在下载中...")
+                elif i < 80:
+                    self.splash.update_status("正在下载模型...", f"下载中 {i}% - 即将完成")
+                else:
+                    self.splash.update_status("正在下载模型...", f"下载中 {i}% - 最后阶段")
+            except:
+                break
  
      
     def capture_screen(self):
@@ -263,150 +191,151 @@ class NSFWDetector:
             return None
      
     def capture_active_window(self):
-        """捕获活动窗口"""
+        """捕获活动窗口（真正的窗口区域）"""
         try:
             print("正在捕获活动窗口...")
-            # 简化版本，仍然捕获整个屏幕
-            image = ImageGrab.grab()
-            print(f"成功捕获活动窗口区域，尺寸: {image.size}")
+            
+            # 获取前台窗口句柄
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            
+            if hwnd == 0:
+                print("无法获取活动窗口，回退到全屏捕获")
+                return ImageGrab.grab()
+            
+            # 获取窗口矩形区域
+            rect = ctypes.wintypes.RECT()
+            ctypes.windll.user32.GetWindowRect(hwnd, ctypes.pointer(rect))
+            
+            left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+            width = right - left
+            height = bottom - top
+            
+            # 检查窗口是否有效
+            if width <= 0 or height <= 0 or width > 10000 or height > 10000:
+                print(f"窗口尺寸异常 ({width}x{height})，回退到全屏捕获")
+                return ImageGrab.grab()
+            
+            # 捕获窗口区域
+            print(f"活动窗口位置: ({left}, {top}, {right}, {bottom})")
+            image = ImageGrab.grab(bbox=(left, top, right, bottom))
+            print(f"成功捕获活动窗口，尺寸: {image.size}")
             return image
+            
         except Exception as e:
-            print(f"活动窗口捕获失败: {e}")
-            return None
+            print(f"活动窗口捕获失败: {e}，回退到全屏捕获")
+            return ImageGrab.grab()
      
     def detect_nsfw(self, image):
-        """执行NSFW检测（仅使用真实模型）"""
+        """执行NSFW检测 - 返回0~1之间的置信度"""
         print("执行NSFW检测...")
          
         if not image:
             print("没有图像可检测")
             return None
-         
-        # 检查依赖是否可用
-        if not self.tf_available or not self.nsfwpy_available:
-            print("警告: 缺少必要依赖，无法执行NSFW检测")
-            # 返回安全的默认值，避免程序崩溃
-            return {
-                'safe': 0.0,
-                'nsfw': 0.0,
-                'details': {"error": "缺少TensorFlow或nsfwpy依赖"}
-            }
-         
-        if not self.detector:
-            print("警告: 真实模型未加载，尝试重新初始化...")
-            self.initialize_detector()
-            if not self.detector:
-                print("错误: 无法加载NSFW模型，检测失败")
-                # 返回安全的默认值，避免程序崩溃
+        
+        # 首次检测时加载模型
+        if not self.model_loaded:
+            print("首次检测，正在加载模型...")
+            
+            # 检查依赖
+            if self.transformers_available is None:
+                try:
+                    from transformers import pipeline
+                    self.transformers_available = True
+                    print("✓ Transformers 可用")
+                except:
+                    self.transformers_available = False
+                    print("✗ Transformers 不可用")
+            
+            if self.torch_available is None:
+                try:
+                    import torch
+                    self.torch_available = True
+                    print(f"✓ PyTorch 可用 (版本 {torch.__version__})")
+                except:
+                    self.torch_available = False
+                    print("✗ PyTorch 不可用")
+            
+            if not self.transformers_available or not self.torch_available:
+                print("✗ 缺少必要依赖，无法执行NSFW检测")
                 return {
                     'safe': 0.0,
                     'nsfw': 0.0,
-                    'details': {"error": "无法初始化NSFW模型"}
+                    'details': {"error": "缺少 Transformers 或 PyTorch 依赖"}
                 }
+            
+            # 加载模型（会自动显示下载进度如果需要）
+            self.initialize_detector()
+            self.model_loaded = True
+         
+        if not self.detector:
+            print("✗ 模型加载失败")
+            return {
+                'safe': 0.0,
+                'nsfw': 0.0,
+                'details': {"error": "无法初始化NSFW模型"}
+            }
          
         try:
-            print("使用真实NSFW模型进行检测...")
+            print("使用 Transformers 模型进行检测...")
             start_time = time.time()
-             
-            # 优化图像处理以减少内存使用
-            max_size = 1024  # 限制图像最大尺寸以减少内存消耗
-            if max(image.size) > max_size:
-                print(f"图像尺寸过大 ({image.size})，调整大小...")
-                image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-                print(f"调整后的图像尺寸: {image.size}")
-             
-            # 使用真实模型检测
-            result = self.detector.predict_pil_image(image)
+            
+            width, height = image.size
+            print(f"原始图像尺寸: {width}x{height}")
+            
+            # 优化预处理：保留更多细节，不过度缩小
+            # 新策略：只在图像非常大时才缩小，且保留更高分辨率
+            min_target = 600   # 最小尺寸（放大阈值）
+            max_target = 2048  # 最大尺寸（缩小阈值，从1200提高到2048）
+            
+            min_dim = min(width, height)
+            max_dim = max(width, height)
+            
+            # 如果图像太小，放大到至少 600px
+            if min_dim < min_target:
+                scale = min_target / min_dim
+                new_width = int(width * scale)
+                new_height = int(height * scale)
+                print(f"图像较小，放大到 {new_width}x{new_height} 以提高检测精度...")
+                image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            # 只在图像非常大时才缩小（超过2048px）
+            elif max_dim > max_target:
+                scale = max_target / max_dim
+                new_width = int(width * scale)
+                new_height = int(height * scale)
+                print(f"图像过大，缩小到 {new_width}x{new_height}...")
+                image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            else:
+                print(f"图像尺寸适中 ({width}x{height})，保持原样检测...")
+            
+            # 使用预处理后的图像进行检测
+            result = self.detector(image)
+            
             end_time = time.time()
-             
             print(f"检测完成，耗时: {end_time - start_time:.2f}秒")
-            print(f"原始检测结果类型: {type(result)}")
+            print(f"检测结果: {result}")
              
-            # 增强防御性编程，处理可能的元组或其他数据类型
+            # 提取 NSFW 置信度
+            # 支持多种模型输出格式
             nsfw_score = 0.0
             safe_score = 0.0
-             
-            # 检查result是否为字典类型
-            if isinstance(result, dict):
-                print(f"检测结果是字典，键: {list(result.keys())}")
-                # 使用get方法安全访问字典键，设置默认值
-                try:
-                    nsfw_score = (float(result.get('porn', 0)) +
-                                float(result.get('hentai', 0)) +
-                                float(result.get('sexy', 0)))
-                    safe_score = (float(result.get('neutral', 0)) +
-                                float(result.get('drawing', 0)))
-                except (ValueError, TypeError) as e:
-                    print(f"转换分数时出错: {e}")
-            # 检查result是否为元组类型
-            elif isinstance(result, tuple):
-                print(f"检测结果是元组，长度: {len(result)}")
-                # 更安全地处理元组索引
-                try:
-                    # 只访问确保存在的索引，避免越界
-                    nsfw_score = 0.0
-                    safe_score = 0.0
-                     
-                    # 动态根据元组长度计算分数
-                    if len(result) >= 1:
-                        nsfw_score += float(result[0]) if result[0] is not None else 0
-                    if len(result) >= 2:
-                        nsfw_score += float(result[1]) if result[1] is not None else 0
-                    if len(result) >= 3:
-                        nsfw_score += float(result[2]) if result[2] is not None else 0
-                    if len(result) >= 4:
-                        safe_score += float(result[3]) if result[3] is not None else 0
-                    if len(result) >= 5:
-                        safe_score += float(result[4]) if result[4] is not None else 0
-                except (ValueError, TypeError) as e:
-                    print(f"转换元组分数时出错: {e}")
-            # 检查是否为其他可迭代类型
-            elif hasattr(result, '__iter__') and not isinstance(result, (str, bytes)):
-                print(f"检测结果是可迭代对象，类型: {type(result)}")
-                try:
-                    # 转换为列表并安全处理
-                    result_list = list(result)
-                    print(f"转换为列表后的长度: {len(result_list)}")
-                    # 只使用前5个元素（如果存在）
-                    for i, value in enumerate(result_list[:5]):
-                        try:
-                            value_float = float(value) if value is not None else 0
-                            if i < 3:  # 前3个认为是NSFW类别
-                                nsfw_score += value_float
-                            else:  # 后2个认为是安全类别
-                                safe_score += value_float
-                        except (ValueError, TypeError):
-                            print(f"元素 {i} 无法转换为浮点数")
-                except Exception as e:
-                    print(f"处理可迭代结果时出错: {e}")
-            else:
-                print(f"警告: 未知的结果类型，无法计算分数")
-             
-            print(f"NSFW总分: {nsfw_score:.4f}")
-            print(f"安全内容总分: {safe_score:.4f}")
-             
-            # 构建详细的分类信息
             detailed_info = {}
+            
+            for item in result:
+                label = item['label'].lower()
+                score = float(item['score'])
+                detailed_info[label] = score
+                
+                # NSFW 相关标签（支持多种模型）
+                if any(keyword in label for keyword in ['nsfw', 'porn', 'hentai', 'sexy', 'explicit']):
+                    nsfw_score += score
+                # 安全相关标签
+                elif any(keyword in label for keyword in ['normal', 'safe', 'sfw', 'neutral', 'drawings']):
+                    safe_score += score
              
-            # 根据结果类型构建详细信息
-            if isinstance(result, dict):
-                # 字典类型 - 保存各类别的具体分数
-                categories = ['porn', 'hentai', 'sexy', 'neutral', 'drawing']
-                for cat in categories:
-                    if cat in result:
-                        detailed_info[cat] = float(result[cat]) if result[cat] is not None else 0.0
-            elif isinstance(result, tuple) or (hasattr(result, '__iter__') and not isinstance(result, (str, bytes))):
-                # 元组或可迭代类型 - 映射到标准类别
-                result_list = list(result) if not isinstance(result, tuple) else result
-                category_names = ['porn', 'hentai', 'sexy', 'neutral', 'drawing']
-                for i, name in enumerate(category_names):
-                    if i < len(result_list):
-                        detailed_info[name] = float(result_list[i]) if result_list[i] is not None else 0.0
-             
-            # 添加总分信息
-            detailed_info['total_nsfw'] = nsfw_score
-            detailed_info['total_safe'] = safe_score
-            detailed_info['result_type'] = str(type(result))
+            print(f"详细分类: {detailed_info}")
+            print(f"NSFW 总分: {nsfw_score:.3f}")
+            print(f"安全总分: {safe_score:.3f}")
              
             return {
                 'safe': safe_score,
@@ -414,30 +343,10 @@ class NSFWDetector:
                 'details': detailed_info
             }
              
-        except IndexError as e:
-            print(f"索引错误 (可能是元组索引越界): {e}")
-            import traceback
-            traceback.print_exc()
-            # 返回默认值避免程序崩溃
-            return {
-                'safe': 0.0,
-                'nsfw': 0.0,
-                'details': f"IndexError: {str(e)}"
-            }
-        except (MemoryError, OverflowError) as e:
-            print(f"内存或溢出错误: {e}")
-            import traceback
-            traceback.print_exc()
-            return {
-                'safe': 0.0,
-                'nsfw': 0.0,
-                'details': f"内存错误: {str(e)}"
-            }
         except Exception as e:
             print(f"检测过程中出错: {e}")
             import traceback
             traceback.print_exc()
-            # 返回安全的默认值，避免程序崩溃
             return {
                 'safe': 0.0,
                 'nsfw': 0.0,
@@ -449,31 +358,43 @@ class NSFWDetector:
         try:
             if hasattr(self, 'detector') and self.detector:
                 print("清理NSFW模型资源...")
-                # 关闭模型
-                if hasattr(self.detector, 'close'):
-                    self.detector.close()
-                elif hasattr(self.detector, '__exit__'):
-                    self.detector.__exit__(None, None, None)
+                self.detector = None
         except Exception as e:
             print(f"清理资源时出错: {e}")
  
 class NSFWMonitorApp:
     """NSFW Content Engagement Tracker 应用"""
-    def __init__(self, use_gui=False):
+    def __init__(self, use_gui=False, splash=None):
         print("初始化 NSFW Content Engagement Tracker...")
+        
+        # 保存 splash 引用
+        self.splash = splash
+        
+        # 更新加载状态
+        if splash:
+            splash.update_status("正在加载配置...", "读取设置文件")
+        
         self.config = Config()
-        self.detector = NSFWDetector()
+        
+        if splash:
+            splash.update_status("正在初始化检测器...", "准备 AI 模型")
+        
+        self.detector = NSFWDetector(splash=splash)
         self.running = False
         self.thread = None
         self.icon = None
-        self.console_visible = True  # 控制台窗口可见性状态
+        self.console_visible = True
         self.use_gui = use_gui
         self.gui = None
-        self.last_alert_time = 0  # 上次弹窗时间
-        self.last_share_check_time = 0  # 上次检查分享提醒的时间
+        self.last_alert_time = 0
+        self.last_share_check_time = 0
+        self.model_loader = None  # 异步模型加载器
         
         # 初始化数据库
         if use_gui:
+            if splash:
+                splash.update_status("正在初始化数据库...", "创建数据表")
+            
             try:
                 from nsfw_db import NSFWDatabase
                 self.db = NSFWDatabase()
@@ -484,8 +405,31 @@ class NSFWMonitorApp:
         else:
             self.db = None
         
-        print(f"配置已设置: 敏感度={self.config.sensitivity}, 检测间隔={self.config.check_interval}秒")
+        # 不在这里预加载模型，由 startup_manager 统一管理
+        # 这样可以更好地控制启动流程和进度显示
+        
+        print(f"配置已设置: 敏感度={self.config.sensitivity}, 检测间隔={self.config.check_interval}秒, 监控模式={self.config.monitor_mode}")
         self.log_message("应用初始化完成")
+    
+    def _preload_model(self):
+        """预加载模型（使用异步加载器，非阻塞）"""
+        try:
+            print("预加载 AI 模型...")
+            
+            # 使用异步加载器
+            from async_model_loader import AsyncModelLoader
+            
+            self.model_loader = AsyncModelLoader(splash=self.splash)
+            load_thread = self.model_loader.load_model_async(self.detector)
+            
+            # 不在这里等待，让加载在后台进行
+            # 模型会在后台加载，首次检测时如果还没加载完会等待
+            print("✓ 模型开始在后台加载...")
+            
+        except Exception as e:
+            print(f"模型预加载失败: {e}")
+            import traceback
+            traceback.print_exc()
      
     def hide_console(self):
         """隐藏控制台窗口"""
@@ -655,8 +599,13 @@ class NSFWMonitorApp:
                  
                 # 截图 - 加入超时或分段处理
                 try:
+                    print(f"当前监控模式: {self.config.monitor_mode}")
                     if self.config.monitor_mode == 'active_window':
                         image = self.detector.capture_active_window()
+                    elif self.config.monitor_mode == 'hybrid':
+                        # 混合模式：同时检测活动窗口和全屏，活动窗口权重更高
+                        print("启用混合检测模式...")
+                        image = None  # 将在检测阶段处理
                     else:
                         image = self.detector.capture_screen()
                 except Exception as capture_error:
@@ -672,7 +621,44 @@ class NSFWMonitorApp:
                  
                 # 检测 - 加入异常处理
                 try:
-                    result = self.detector.detect_nsfw(image)
+                    if self.config.monitor_mode == 'hybrid':
+                        # 混合模式：分别检测活动窗口和全屏
+                        print("=== 混合检测模式 ===")
+                        
+                        # 1. 检测活动窗口（权重 70%）
+                        active_window = self.detector.capture_active_window()
+                        result_active = self.detector.detect_nsfw(active_window) if active_window else None
+                        
+                        # 2. 检测全屏（权重 30%）
+                        full_screen = self.detector.capture_screen()
+                        result_full = self.detector.detect_nsfw(full_screen) if full_screen else None
+                        
+                        # 3. 加权合并结果
+                        if result_active and result_full:
+                            nsfw_active = result_active.get('nsfw', 0.0)
+                            nsfw_full = result_full.get('nsfw', 0.0)
+                            
+                            # 活动窗口权重 70%，全屏权重 30%
+                            nsfw_weighted = nsfw_active * 0.7 + nsfw_full * 0.3
+                            safe_weighted = result_active.get('safe', 0.0) * 0.7 + result_full.get('safe', 0.0) * 0.3
+                            
+                            print(f"活动窗口 NSFW: {nsfw_active:.3f} | 全屏 NSFW: {nsfw_full:.3f}")
+                            print(f"加权结果 NSFW: {nsfw_weighted:.3f} (活动窗口70% + 全屏30%)")
+                            
+                            result = {
+                                'nsfw': nsfw_weighted,
+                                'safe': safe_weighted,
+                                'details': {
+                                    'active_window': result_active.get('details', {}),
+                                    'full_screen': result_full.get('details', {}),
+                                    'weighted_nsfw': nsfw_weighted
+                                }
+                            }
+                        else:
+                            result = result_active or result_full
+                    else:
+                        # 普通模式
+                        result = self.detector.detect_nsfw(image)
                 except Exception as detect_error:
                     print(f"NSFW检测异常: {detect_error}")
                     self.log_message(f"NSFW检测异常: {detect_error}")
@@ -745,10 +731,19 @@ class NSFWMonitorApp:
                         self._check_share_reminder()
                     
                     if is_nsfw:
+                        # 增加戒色追踪器的 NSFW 计数
+                        if self.gui and hasattr(self.gui, 'abstinence'):
+                            try:
+                                self.gui.abstinence.increment_nsfw_count()
+                                print("已记录到戒色追踪器")
+                            except Exception as abs_error:
+                                print(f"戒色追踪器更新失败: {abs_error}")
+                        
                         current_time = time.time()
                         time_since_last_alert = current_time - self.last_alert_time
                         
                         print(f"⚠ 检测到不适宜内容！NSFW分数: {nsfw_score:.4f} (阈值: {self.config.sensitivity})")
+                        print(f"   详细分数 - NSFW: {nsfw_score:.4f}, SFW: {safe_score:.4f}")
                         self.log_message(f"检测到不适宜内容 - NSFW分数: {nsfw_score:.4f}")
                         
                         # 检查是否启用弹窗
@@ -765,7 +760,7 @@ class NSFWMonitorApp:
                         else:
                             print("弹窗已禁用，仅记录警告")
                     else:
-                        print(f"✓ 内容安全 - NSFW分数: {nsfw_score:.4f}")
+                        print(f"✓ 内容安全 - NSFW: {nsfw_score:.4f}, SFW: {safe_score:.4f} (阈值: {self.config.sensitivity})")
                 except Exception as alert_error:
                     print(f"警告显示异常: {alert_error}")
                     self.log_message(f"警告显示异常: {alert_error}")
@@ -917,7 +912,46 @@ class NSFWMonitorApp:
             print("启动 GUI 模式...")
             try:
                 from gui_app import NSFWMonitorGUI
+                
+                # 定义关闭 splash 的函数
+                def close_splash_when_ready():
+                    """等待模型加载完成后关闭 splash"""
+                    if self.model_loader and not self.model_loader.loaded:
+                        # 模型还在加载，100ms 后再检查
+                        if self.splash and hasattr(self.splash, 'root'):
+                            self.splash.root.after(100, close_splash_when_ready)
+                    else:
+                        # 模型加载完成或没有使用异步加载器
+                        if self.splash:
+                            if self.model_loader and self.model_loader.loaded:
+                                self.detector.model_loaded = True
+                                self.detector.transformers_available = True
+                                self.detector.torch_available = True
+                            
+                            self.splash.update_status("启动完成", "准备就绪")
+                            import time
+                            time.sleep(0.3)
+                            self.splash.close()
+                            self.splash = None
+                
+                # 更新 splash 状态
+                if self.splash:
+                    self.splash.update_status("正在创建界面...", "初始化 GUI 组件")
+                
                 self.gui = NSFWMonitorGUI(self)
+                
+                # GUI 创建完成后，等待模型加载完成再关闭 splash
+                if self.splash:
+                    if self.model_loader:
+                        # 使用异步方式等待
+                        self.splash.root.after(100, close_splash_when_ready)
+                    else:
+                        # 没有使用异步加载器，直接关闭
+                        self.splash.update_status("启动完成", "准备就绪")
+                        import time
+                        time.sleep(0.3)
+                        self.splash.close()
+                        self.splash = None
                 
                 # 如果配置为启动时自动监控
                 if self.config.start_on_launch:
@@ -930,6 +964,10 @@ class NSFWMonitorApp:
                 print(f"GUI 启动失败: {e}")
                 import traceback
                 traceback.print_exc()
+                # 确保关闭 splash
+                if self.splash:
+                    self.splash.close()
+                    self.splash = None
             return
          
         # 托盘模式（原有逻辑）
@@ -991,12 +1029,100 @@ def main():
             print("使用 GUI 模式")
     else:
         print("使用 GUI 模式（添加 --tray 参数启用托盘模式）")
+    
+    # 显示启动加载界面（仅 GUI 模式）
+    splash = None
+    if use_gui:
+        try:
+            from splash_screen import show_splash_screen
+            splash = show_splash_screen()
+            splash.update_status("正在初始化...", "加载配置文件")
+        except Exception as e:
+            print(f"无法显示启动界面: {e}")
+            splash = None
+    
+    # 检测模型是否存在
+    if splash:
+        splash.update_status("正在检测模型...", "检查 AI 模型文件")
+        
+        # 创建临时检测器实例来检查模型
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        model_cache_dir = os.path.join(script_dir, "models")
+        model_local_path = os.path.join(model_cache_dir, "models--Falconsai--nsfw_image_detection")
+        
+        if not os.path.exists(model_local_path):
+            print("未检测到模型，将在启动时下载...")
+            splash.update_status("准备下载模型...", "首次运行需要下载约90MB")
+        else:
+            print("检测到本地模型")
+            splash.update_status("模型已就绪", "从本地加载")
      
     # 全局异常捕获，确保程序不会在启动时直接崩溃
     try:
-        # 创建并运行监控应用
-        app = NSFWMonitorApp(use_gui=use_gui)
-        app.run()
+        # 创建应用实例（不启动模型加载）
+        if splash:
+            splash.update_status("正在初始化...", "创建应用实例")
+        
+        app = NSFWMonitorApp(use_gui=use_gui, splash=splash)
+        
+        # 使用启动管理器来协调所有启动任务
+        if use_gui and splash:
+            from startup_manager import create_startup_sequence
+            
+            # 创建启动序列
+            startup_mgr = create_startup_sequence(app, splash)
+            
+            # 定义完成回调
+            def on_startup_complete():
+                """启动完成后的回调"""
+                print("\n✓ 启动序列完成")
+                
+                # 标记模型已加载
+                if app.detector.detector:
+                    app.detector.model_loaded = True
+                    app.detector.transformers_available = True
+                    app.detector.torch_available = True
+                
+                # 在主线程中关闭 splash 并启动 GUI
+                if splash and hasattr(splash, 'root'):
+                    def close_and_run():
+                        """关闭 splash 并启动 GUI"""
+                        splash.update_status("启动完成", "准备就绪")
+                        
+                        # 使用 after 延迟关闭，而不是 sleep
+                        def actually_close():
+                            splash.close()
+                            app.splash = None
+                            
+                            # 启动 GUI
+                            try:
+                                from gui_app import NSFWMonitorGUI
+                                app.gui = NSFWMonitorGUI(app)
+                                
+                                if app.config.start_on_launch:
+                                    print("配置为自动启动监控")
+                                    app.start_monitoring()
+                                
+                                app.gui.run()
+                            except Exception as e:
+                                print(f"GUI 启动失败: {e}")
+                                import traceback
+                                traceback.print_exc()
+                        
+                        # 500ms 后关闭
+                        splash.root.after(500, actually_close)
+                    
+                    splash.root.after(100, close_and_run)
+            
+            # 运行启动任务
+            startup_mgr.run_tasks(on_complete=on_startup_complete)
+            
+            # 运行 splash 事件循环（等待启动完成）
+            splash.root.mainloop()
+        else:
+            # 托盘模式或没有 splash，直接运行
+            app.run()
+        
          
     except KeyboardInterrupt:
         print("用户中断操作")

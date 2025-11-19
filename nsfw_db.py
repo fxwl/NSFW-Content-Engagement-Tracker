@@ -14,8 +14,8 @@ import threading
 class NSFWDatabase:
     """NSFW 检测数据库管理类"""
     
-    def __init__(self, db_path="data/engagement_tracker.db"):
-        """初始化数据库"""
+    def __init__(self, db_path="data/tracker.db"):
+        """初始化数据库（统一数据库）"""
         # 确保 data 目录存在
         db_dir = os.path.dirname(db_path)
         if db_dir and not os.path.exists(db_dir):
@@ -66,6 +66,29 @@ class NSFWDatabase:
                 )
             ''')
             
+            # 创建戒色记录表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS abstinence_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    start_date TEXT NOT NULL,
+                    end_date TEXT,
+                    days_lasted INTEGER DEFAULT 0,
+                    nsfw_count INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'active',
+                    notes TEXT
+                )
+            ''')
+            
+            # 创建每日戒色统计表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS abstinence_daily_stats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL UNIQUE,
+                    nsfw_detections INTEGER DEFAULT 0,
+                    total_checks INTEGER DEFAULT 0
+                )
+            ''')
+            
             # 创建索引
             cursor.execute('''
                 CREATE INDEX IF NOT EXISTS idx_timestamp 
@@ -75,6 +98,11 @@ class NSFWDatabase:
             cursor.execute('''
                 CREATE INDEX IF NOT EXISTS idx_is_nsfw 
                 ON detection_records(is_nsfw)
+            ''')
+            
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_abstinence_status 
+                ON abstinence_records(status)
             ''')
             
             conn.commit()

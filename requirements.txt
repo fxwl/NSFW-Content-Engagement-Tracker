@@ -1,20 +1,21 @@
-# NSFW Content Engagement Tracker 依赖列表
-# 使用命令安装: pip install -r requirements.txt
+# NSFW Content Engagement Tracker v1.1 - 依赖列表
+
+# AI 模型框架
+transformers>=4.30.0
+torch>=2.0.0
 
 # 图像处理
-Pillow>=9.0.0
+pillow>=9.0.0
 
 # 系统托盘
 pystray>=0.19.0
 
-# 深度学习框架
-tensorflow>=2.10.0
-
-# NSFW 检测
-nsfwpy>=0.1.0
-
 # PDF 导出
-reportlab>=4.0.0
+reportlab>=3.6.0
 
-# 打包工具（可选）
-# pyinstaller>=5.0.0
+# 其他依赖（Python 内置，无需安装）
+# - tkinter (GUI 界面)
+# - sqlite3 (数据库)
+# - ctypes (Windows API)
+# - threading (多线程)
+# - json (配置文件)

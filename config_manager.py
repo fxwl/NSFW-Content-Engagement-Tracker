@@ -26,9 +26,9 @@ class ConfigManager:
     def _get_default_config(self):
         """获取默认配置"""
         return {
-            "sensitivity": 0.6,
+            "sensitivity": 0.45,  # 降低阈值，提高敏感度（原 0.6）
             "check_interval": 3,
-            "monitor_mode": "full_screen",
+            "monitor_mode": "hybrid",  # 默认使用混合模式（活动窗口70% + 全屏30%）
             "alert_text": "🔥 发现色图！",
             "start_on_launch": False,  # 默认不自动启动
             "auto_start_monitoring": True,  # 启动后自动开始监控

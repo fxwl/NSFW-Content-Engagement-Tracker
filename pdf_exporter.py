@@ -257,3 +257,179 @@ class PDFExporter:
             import traceback
             traceback.print_exc()
             return False
+    
+    def export_abstinence_report(self, records, stats, filename):
+        """
+        导出戒色记录报告
+        
+        Args:
+            records: 戒色记录列表
+            stats: 统计数据字典
+            filename: 输出文件名
+        
+        Returns:
+            bool: 是否成功
+        """
+        try:
+            doc = SimpleDocTemplate(filename, pagesize=A4)
+            story = []
+            
+            # 创建样式
+            styles = getSampleStyleSheet()
+            
+            # 标题样式（绿色主题）
+            title_style = ParagraphStyle(
+                'CustomTitle',
+                parent=styles['Heading1'],
+                fontName=self.chinese_font,
+                fontSize=24,
+                textColor=colors.HexColor('#2E7D32'),  # 深绿色
+                spaceAfter=30,
+                alignment=TA_CENTER
+            )
+            
+            # 正文样式
+            normal_style = ParagraphStyle(
+                'CustomNormal',
+                parent=styles['Normal'],
+                fontName=self.chinese_font,
+                fontSize=12,
+                leading=20
+            )
+            
+            # 标题
+            title = Paragraph(f"戒色记录报告", title_style)
+            story.append(title)
+            
+            subtitle = Paragraph(f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", normal_style)
+            story.append(subtitle)
+            story.append(Spacer(1, 20))
+            
+            # 总体统计
+            story.append(Paragraph("【总体统计】", ParagraphStyle(
+                'SectionTitle',
+                parent=normal_style,
+                fontSize=16,
+                textColor=colors.HexColor('#388E3C'),  # 绿色
+                spaceAfter=10
+            )))
+            
+            stats_data = [
+                ['统计项目', '数值'],
+                ['总周期数', f"{stats['total_periods']} 次"],
+                ['历史最佳记录', f"{stats['max_days']} 天"],
+                ['平均坚持时长', f"{stats['avg_days']} 天"],
+                ['累计色图检测', f"{stats['total_nsfw']} 次"],
+            ]
+            
+            stats_table = Table(stats_data, colWidths=[8*cm, 8*cm])
+            stats_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#81C784')),  # 浅绿色
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('FONTNAME', (0, 0), (-1, -1), self.chinese_font),
+                ('FONTSIZE', (0, 0), (-1, 0), 14),
+                ('FONTSIZE', (0, 1), (-1, -1), 12),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+                ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#E8F5E9')),  # 极浅绿色
+                ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#4CAF50'))  # 绿色边框
+            ]))
+            
+            story.append(stats_table)
+            story.append(Spacer(1, 20))
+            
+            # 戒色记录详情
+            story.append(Paragraph(f"【戒色记录详情】（共 {len(records)} 条）", ParagraphStyle(
+                'SectionTitle',
+                parent=normal_style,
+                fontSize=16,
+                textColor=colors.HexColor('#388E3C'),  # 绿色
+                spaceAfter=10
+            )))
+            
+            if records:
+                # 表头
+                records_data = [['周期', '开始日期', '结束日期', '坚持天数', '色图次数', '状态']]
+                
+                # 数据行
+                for idx, record in enumerate(records, 1):
+                    start_date = record['start_date'][:16] if record['start_date'] else '--'
+                    end_date = record['end_date'][:16] if record['end_date'] else '--'
+                    days = f"{record['days_lasted']} 天"
+                    nsfw_count = f"{record['nsfw_count']} 次"
+                    status = "破戒" if record['status'] == 'relapsed' else "进行中"
+                    
+                    records_data.append([str(idx), start_date, end_date, days, nsfw_count, status])
+                
+                records_table = Table(records_data, colWidths=[2*cm, 4*cm, 4*cm, 3*cm, 3*cm, 2*cm])
+                records_table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#66BB6A')),  # 中绿色
+                    ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                    ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                    ('FONTNAME', (0, 0), (-1, -1), self.chinese_font),
+                    ('FONTSIZE', (0, 0), (-1, 0), 11),
+                    ('FONTSIZE', (0, 1), (-1, -1), 10),
+                    ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
+                    ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#F1F8E9')),  # 极浅绿色
+                    ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#4CAF50')),  # 绿色边框
+                    ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#F1F8E9'), colors.HexColor('#E8F5E9')])  # 交替行色
+                ]))
+                
+                story.append(records_table)
+            else:
+                story.append(Paragraph("暂无戒色记录", normal_style))
+            
+            story.append(Spacer(1, 20))
+            
+            # 鼓励语
+            story.append(Paragraph("【鼓励寄语】", ParagraphStyle(
+                'SectionTitle',
+                parent=normal_style,
+                fontSize=16,
+                textColor=colors.HexColor('#388E3C'),  # 绿色
+                spaceAfter=10
+            )))
+            
+            if stats['max_days'] >= 30:
+                encouragement = "★ 恭喜你！已经坚持了30天以上，这是一个了不起的成就！继续保持，你一定能做得更好！"
+            elif stats['max_days'] >= 14:
+                encouragement = "★ 很棒！已经坚持了2周以上，你正在养成良好的习惯！加油，继续前进！"
+            elif stats['max_days'] >= 7:
+                encouragement = "★ 不错！已经坚持了一周，这是一个好的开始！相信自己，你可以做到更好！"
+            elif stats['max_days'] >= 3:
+                encouragement = "★ 加油！已经迈出了第一步，坚持就是胜利！每一天都是新的进步！"
+            else:
+                encouragement = "★ 开始你的戒色之旅吧！相信自己，你一定能够成功！每一次尝试都是成长的机会！"
+            
+            story.append(Paragraph(encouragement, ParagraphStyle(
+                'Encouragement',
+                parent=normal_style,
+                fontSize=13,
+                textColor=colors.HexColor('#2E7D32'),  # 深绿色
+                alignment=TA_CENTER,
+                spaceAfter=10
+            )))
+            
+            # 页脚
+            story.append(Spacer(1, 30))
+            footer = Paragraph(
+                f"报告生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | NSFW Content Engagement Tracker",
+                ParagraphStyle(
+                    'Footer',
+                    parent=normal_style,
+                    fontSize=10,
+                    textColor=colors.grey,
+                    alignment=TA_CENTER
+                )
+            )
+            story.append(footer)
+            
+            # 生成 PDF
+            doc.build(story)
+            return True
+            
+        except Exception as e:
+            print(f"戒色记录PDF导出失败: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
